@@ -1,11 +1,11 @@
 {
   "name": "@threeplay/test-support",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "description": "Test Support Utilities",
   "main": "dist/index.js",
   "dist": {},
   "files": [
-    "./dist"
+    "dist"
   ],
   "engine": {
     "node": "16.12"

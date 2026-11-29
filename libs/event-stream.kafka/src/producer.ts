@@ -13,6 +13,20 @@ enum KafkaConnectionState {
     Disconnecting = 'disconnecting',
 }
 
+export interface KafkaEventStreamEmitterOptions {
+    /**
+     * Interval for the background flush that drains anything still queued (after a failed send,
+     * or events queued while a send was in flight). 0 disables it. Default: 1000ms.
+     */
+    autoFlushIntervalMs?: number;
+    /** Max events per `sendBatch` call. The queue is drained in batches of this size. Default: 100. */
+    maxBatchSize?: number;
+}
+
+const DEFAULT_AUTO_FLUSH_INTERVAL_MS = 1000;
+const DEFAULT_MAX_BATCH_SIZE = 100;
+const RECONNECT_DELAY_MS = 5000;
+
 export class KafkaEventStreamEmitter implements EventStreamEmitter {
     private isEnabled = false;
     private state: KafkaConnectionState = KafkaConnectionState.Disconnected;
@@ -20,28 +34,45 @@ export class KafkaEventStreamEmitter implements EventStreamEmitter {
     private batch: TopicEvent[] = [];
     private callback = new Callback();
     private registry: CachedSchemaRegistry;
+    private connecting?: Promise<void>;
+    private draining?: Promise<void>;
+    private autoFlushTimer?: NodeJS.Timeout;
+    private readonly autoFlushIntervalMs: number;
+    private readonly maxBatchSize: number;
 
     public static withConfig(config: {
         clientId: string;
         brokers: string[],
         schemaRegistry: SchemaRegistry,
-    }): KafkaEventStreamEmitter {
+    } & KafkaEventStreamEmitterOptions): KafkaEventStreamEmitter {
         return this.withClient(new Kafka({
             clientId: config.clientId,
             brokers: config.brokers,
-        }), config.schemaRegistry);
+        }), config.schemaRegistry, config);
     }
 
-    public static withClient(client: Kafka, schemaRegistry: SchemaRegistry): KafkaEventStreamEmitter {
-        return new KafkaEventStreamEmitter(client.producer(), schemaRegistry);
+    public static withClient(
+        client: Kafka,
+        schemaRegistry: SchemaRegistry,
+        options: KafkaEventStreamEmitterOptions = {},
+    ): KafkaEventStreamEmitter {
+        return new KafkaEventStreamEmitter(client.producer(), schemaRegistry, options);
     }
 
     private constructor(
         private readonly producer: Producer,
         schemaRegistry: SchemaRegistry,
+        options: KafkaEventStreamEmitterOptions,
     ) {
         this.registry = CachedSchemaRegistry.wrapIfNeeded(schemaRegistry);
+        this.autoFlushIntervalMs = options.autoFlushIntervalMs ?? DEFAULT_AUTO_FLUSH_INTERVAL_MS;
+        this.maxBatchSize = Math.max(1, options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE);
         this.enable({ resetBuffer: true }).catch();
+    }
+
+    /** Events accepted by `emit` that have not been sent to Kafka yet. */
+    public get pending(): number {
+        return this.queue.length + this.batch.length;
     }
 
     public async enable(options: { resetBuffer?: boolean }): Promise<void> {
@@ -51,38 +82,132 @@ export class KafkaEventStreamEmitter implements EventStreamEmitter {
                 this.queue = [];
                 this.batch = [];
             }
-            this.callback.once(1000, () => this.connect());
+            this.startAutoFlush();
+            this.callback.once(1000, async () => this.drainInBackground());
         }
     }
 
-    public async disable(options: { flush?: boolean }): Promise<void> {
+    public async disable(options: { flush?: boolean } = {}): Promise<void> {
         if (this.isEnabled) {
+            if (options.flush) {
+                await this.flush().catch(e => console.log(`Error flushing on disable`, e));
+            }
             this.isEnabled = false;
+            this.stopAutoFlush();
+            this.callback.cancel();
+            await this.disconnect();
         }
     }
 
+    /**
+     * Queues the event and returns without waiting for Kafka. Use `flush()` to wait for delivery.
+     */
     public async emit(event: TopicEvent): Promise<void> {
         this.queue.push(event);
-        this.onEventQueued().catch();
+        if (this.isEnabled) {
+            this.drainInBackground();
+        }
     }
 
-    private async connect(): Promise<void> {
+    /**
+     * Sends everything queued so far. Resolves once the queue is empty, rejects if a send fails
+     * (the failed batch stays queued and is retried by the next flush).
+     */
+    public async flush(): Promise<void> {
+        while (this.pending > 0) {
+            await this.drain();
+        }
+    }
+
+    private startAutoFlush(): void {
+        if (this.autoFlushIntervalMs > 0 && !this.autoFlushTimer) {
+            this.autoFlushTimer = setInterval(() => {
+                if (this.pending > 0) {
+                    this.drainInBackground();
+                }
+            }, this.autoFlushIntervalMs);
+            this.autoFlushTimer.unref?.();
+        }
+    }
+
+    private stopAutoFlush(): void {
+        if (this.autoFlushTimer) {
+            clearInterval(this.autoFlushTimer);
+            this.autoFlushTimer = undefined;
+        }
+    }
+
+    private drainInBackground(): void {
+        this.drain().catch(e => console.log(`Error during flush`, e));
+    }
+
+    /** Single in-flight drain: concurrent callers share it. */
+    private drain(): Promise<void> {
+        if (!this.draining) {
+            this.draining = this.drainQueue().finally(() => {
+                this.draining = undefined;
+            });
+        }
+        return this.draining;
+    }
+
+    private async drainQueue(): Promise<void> {
+        if (this.pending === 0) {
+            return;
+        }
+        if (this.state !== KafkaConnectionState.Ready) {
+            await this.connect();
+        }
+        if (this.state !== KafkaConnectionState.Ready) {
+            throw Error(`Kafka producer not connected (${this.state}), ${this.pending} events pending`);
+        }
+        while (this.pending > 0) {
+            try {
+                await this.sendNextBatch();
+            } catch (e) {
+                if (e instanceof KafkaJSConnectionError) {
+                    await this.disconnect();
+                } else {
+                    this.state = KafkaConnectionState.Ready;
+                }
+                throw e;
+            }
+        }
+    }
+
+    private connect(): Promise<void> {
+        if (!this.connecting) {
+            this.connecting = this.doConnect().finally(() => {
+                this.connecting = undefined;
+            });
+        }
+        return this.connecting;
+    }
+
+    private async doConnect(): Promise<void> {
+        if (this.state === KafkaConnectionState.Ready || this.state === KafkaConnectionState.Sending) {
+            return;
+        }
         this.callback.cancel();
         this.state = KafkaConnectionState.Connecting;
         try {
             await this.producer.connect();
             this.state = KafkaConnectionState.Ready;
-            await this.onReady();
         } catch (e) {
+            console.log(`Failed connecting Kafka producer`, e);
             this.state = KafkaConnectionState.Disconnected;
-            this.callback.once(5000, () => this.connect());
+            this.callback.once(RECONNECT_DELAY_MS, async () => {
+                if (this.isEnabled) {
+                    this.drainInBackground();
+                }
+            });
         }
     }
 
-    private async flush(maxItems?: number): Promise<void> {
+    private async sendNextBatch(): Promise<void> {
         this.state = KafkaConnectionState.Sending;
         if (this.batch.length === 0) {
-            this.batch = this.queue.splice(0, maxItems ?? this.queue.length);
+            this.batch = this.queue.splice(0, this.maxBatchSize);
         }
 
         await this.registry.cacheIfNeeded(
@@ -112,30 +237,8 @@ export class KafkaEventStreamEmitter implements EventStreamEmitter {
 
     private async disconnect(): Promise<void> {
         this.state = KafkaConnectionState.Disconnecting;
-        await this.producer.disconnect().catch();
+        await this.producer.disconnect().catch(() => undefined);
         this.state = KafkaConnectionState.Disconnected;
-    }
-
-    private async onReady(): Promise<void> {
-        try {
-            await this.flush(10);
-        } catch (e) {
-            console.log(`Error during flush`, e);
-            if (e instanceof KafkaJSConnectionError) {
-                await this.disconnect();
-            } else {
-                // TODO: Count errors, if too many, disconnect and restart
-                this.state = KafkaConnectionState.Ready;
-            }
-        }
-    }
-
-    private async onEventQueued(): Promise<void> {
-        if (this.state === KafkaConnectionState.Disconnected) {
-            return this.connect();
-        } else if (this.state === KafkaConnectionState.Ready) {
-            return this.onReady();
-        }
     }
 
     private async serialize(event: TopicEvent): Promise<Buffer> {
