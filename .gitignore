@@ -5,3 +5,4 @@ node_modules
 .npmrc
 .nx/cache
 .nx/workspace-data
+.DS_Store
